@@ -89,7 +89,7 @@ labelled `TAPNext N%`, or `occluded N%` below 50 (the box then stays at
 TAPNext's estimate of where the point is). When another client takes the
 server's session, the processor re-seeds at the last point.
 
-The so106 controller binds it to `v`: press `v`, click the wrist image, and
+The arm1 controller binds it to `v`: press `v`, click the wrist image, and
 teleop the arm to watch the box stay on the point; `b` clears it.
 
 ## HTTP
@@ -122,3 +122,13 @@ python -m pytest -q plugins/solarian-tapnext/tests
 
 They run the server's routes over a fake model and the processor over a fake
 client, without torch weights.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 PrimaryKey Inc. The model code
+in `solarian_tapnext/tapnext/` is from
+[tapnet](https://github.com/google-deepmind/tapnet), copyright Google LLC,
+Apache 2.0; see [NOTICE](NOTICE). Checkpoints keep their upstream license.
+
+Solarian and the Solarian logo are trademarks of PrimaryKey Inc. See the
+[trademark policy](https://github.com/solarian-dev/solarian/blob/main/TRADEMARKS.md).

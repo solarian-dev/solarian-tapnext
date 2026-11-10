@@ -1,0 +1,19 @@
+Solarian TAPNext plugin
+Copyright 2026 PrimaryKey Inc.
+
+This product includes software developed by PrimaryKey Inc.
+
+
+Third-party code
+================
+
+solarian_tapnext/tapnext/
+  From TAPNet (https://github.com/google-deepmind/tapnet), Copyright Google
+  LLC, Apache License 2.0; see the LICENSE file in that directory.
+
+
+Model weights
+=============
+
+TAPNext checkpoints are downloaded separately and are not covered by this
+license. They keep their upstream license.

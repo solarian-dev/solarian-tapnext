@@ -3,9 +3,11 @@ name = "solarian-tapnext"
 version = "0.1.0"
 description = "Any-point tracking for Solarian, served by TAPNext++"
 authors = [
-    {name = "Solarian Contributors", email = "solarian@example.com"}
+    {name = "Raul Garreta", email = "raul@solarian.dev"}
 ]
 readme = "README.md"
+license = {text = "Apache-2.0"}
+classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
 # The client side runs wherever a skill or processor follows points, so it
 # needs only what solarian core already ships.
