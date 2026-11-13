@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Iterable, Iterator, NamedTuple, Optional
 
 import numpy as np
 
@@ -66,7 +66,8 @@ def resolve_checkpoint(checkpoint: Optional[str]) -> Path:
 class PointTracker:
     """Not thread-safe: the recurrent state is the tracker's, so one caller at a time."""
 
-    def __init__(self, checkpoint: Optional[str] = None, resolution: int = DEFAULT_RESOLUTION):
+    def __init__(self, checkpoint: Optional[str] = None, resolution: int = DEFAULT_RESOLUTION,
+                 compile: bool = False):
         if resolution <= 0 or resolution % PATCH:
             raise ValueError(f"resolution must be a positive multiple of {PATCH}, got {resolution}")
         import torch
@@ -87,6 +88,11 @@ class PointTracker:
         state = state.get("state_dict", state)
         model.load_state_dict({k.removeprefix("tapnext."): v for k, v in state.items()})
         self.model = model.to(self.device).eval()
+        # The blocks only: TAPNext.forward branches on the Python int state.step,
+        # so compiling it recompiles every frame until it falls back to eager.
+        if compile:
+            for block in self.model.blocks:
+                block.compile()
         self._state = None
         logger.info("TAPNext++ %s ready on %s at %d in %.1f s", self.checkpoint.name, self.device,
                     self.resolution, time.perf_counter() - t0)
@@ -139,8 +145,56 @@ class PointTracker:
     def warm_up(self, n_points: int = 65, steps: int = 3) -> None:
         frame = np.full((self.resolution, self.resolution, 3), 96, np.uint8)
         t0 = time.perf_counter()
-        self.seed(frame, np.full((n_points, 2), self.resolution / 2.0))
-        for _ in range(steps):
-            self.track(frame)
+        # Two point counts, so a compiled model builds its version for any count now.
+        for count in (n_points, 1):
+            self.seed(frame, np.full((count, 2), self.resolution / 2.0))
+            for _ in range(steps):
+                self.track(frame)
         self.reset()
         logger.info("TAPNext++ warmed up in %.1f s", time.perf_counter() - t0)
+
+
+def iter_track(
+    tracker: PointTracker, frames: Iterable[np.ndarray], n: int, seed_frame: int, point,
+    crop: tuple[int, int, int, int] | None = None,
+) -> Iterator[tuple[int, np.ndarray, float]]:
+    """``(k, [x, y], visibility)`` for each of the first ``n`` frames, in the order they are tracked.
+
+    Forwards from ``seed_frame`` (negative counts from the end) to the end,
+    then re-seeded there and backwards to the start: TAPNext only tracks
+    forwards in time. The tracker sees only ``crop`` of each frame; ``point``
+    goes in and the points come out in the frame's own pixels. An occluded
+    point keeps TAPNext's estimate of where it is.
+    """
+    seed_k = seed_frame % n if seed_frame < 0 else min(seed_frame, n - 1)
+    x0, y0, x1, y1 = crop or (0, 0, None, None)
+    px, py = float(point[0]), float(point[1])
+    if crop:
+        px, py = min(max(px, x0), x1 - 1), min(max(py, y0), y1 - 1)
+    seed = [(px - x0, py - y0)]
+
+    def out(k: int, tracked: Tracked) -> tuple[int, np.ndarray, float]:
+        return k, tracked.points[0] + np.array([x0, y0], np.float32), float(tracked.visibility[0])
+
+    # Frames before the seed, kept to track backwards.
+    cache: list[np.ndarray] = []
+    seed_view = None
+    for k, frame in enumerate(frames):
+        if k >= n:
+            break
+        if crop:
+            frame = np.ascontiguousarray(frame[y0:y1, x0:x1])
+        if k < seed_k:
+            cache.append(frame)
+        elif k == seed_k:
+            seed_view = frame
+            yield out(k, tracker.seed(frame, seed))
+        else:
+            yield out(k, tracker.track(frame))
+    if seed_view is None:
+        raise ValueError(f"the video ends before seed frame {seed_k}")
+    if cache:
+        tracker.seed(seed_view, seed)
+        while cache:
+            k = len(cache) - 1
+            yield out(k, tracker.track(cache.pop()))

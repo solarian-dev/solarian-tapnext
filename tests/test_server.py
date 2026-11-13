@@ -1,4 +1,7 @@
+import json
+import tempfile
 import threading
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -8,7 +11,7 @@ from fastapi.testclient import TestClient
 from solarian.utils.wire import encode_arrays
 from solarian_tapnext.client import TapNextClient
 from solarian_tapnext.model import PointTracker, Tracked
-from solarian_tapnext.server import MAX_POINTS, TapNextServer
+from solarian_tapnext.server import MAX_POINTS, NoTrackingSession, TapNextServer
 
 
 class FakeTracker:
@@ -77,6 +80,27 @@ def test_tracker_calls_share_one_thread(server):
     caller.join()
     first, second = server.tracker.threads
     assert first == second != threading.get_ident()
+
+
+def _mp4(n, shape=(24, 32, 3)):
+    from solarian.datasets.video import VideoEncoder
+
+    with tempfile.TemporaryDirectory() as tmp:
+        encoder = VideoEncoder(Path(tmp) / "e.mp4", 10)
+        for _ in range(n):
+            encoder.write(np.zeros(shape, dtype=np.uint8))
+        return encoder.close().read_bytes()
+
+
+def test_an_episode_streams_each_frame_and_holds_off_live_clients(server):
+    lines = server.stream_episode(_mp4(4), 4, 1, (5.0, 6.0), None)
+    first = json.loads(next(lines))
+    with pytest.raises(NoTrackingSession):
+        server.init(np.zeros((8, 8, 3), np.uint8), np.array([[4, 4]], np.float32))
+    rest = [json.loads(line) for line in lines]
+    assert [r["frame"] for r in [first, *rest]] == [1, 2, 3, 0]
+    assert first["point"] == [5.0, 6.0] and rest[0]["point"] == [6.0, 6.0]
+    assert not server.streaming and server.tracker.points is None
 
 
 def test_points_come_back_in_order_and_follow_the_frames(server):

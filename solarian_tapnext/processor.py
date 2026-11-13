@@ -5,23 +5,22 @@ Declared on a camera's ``ModuleObs``::
     target_point = CalculatedField(
         inputs=[MyRobot.wrist_camera.camera.rgb_image],
         processor=TapNextPointProcessor,
-        output=TrackedPointData(),
+        output=PointData(box_px=24),
         conf=str(service_config_path("point_tracker")),
     )
 
 and started with ``controller.start_service("wrist_camera", "target_point",
 point=(x, y))``. Until then, and after ``stop_service``, the value is all
-zeros. The UI draws it as a small box on the image with TAPNext's visibility.
+zeros. The value is ``(x, y, visibility %)``; the UI draws it as a
+``box_px`` square centred on the point with TAPNext's visibility.
 """
 
 import logging
-from typing import Optional, Tuple, Type
 
 import cv2
 import numpy as np
 import requests
 
-from solarian.core.data import BoundingBoxData
 from solarian.core.fisheye import Box, lit_box
 from solarian.services import ServiceProcessor
 
@@ -29,20 +28,6 @@ from solarian_tapnext.client import TapNextClient
 from solarian_tapnext.model import Tracked
 
 logger = logging.getLogger(__name__)
-
-
-class TrackedPointData(BoundingBoxData):
-    """``(x0, y0, x1, y1, visibility %)``: a square centred on the tracked point,
-    in the source image's pixels. All zeros = no point."""
-
-    shape: Optional[Tuple[int, ...]] = (5,)
-    dtype: Type = np.int32
-
-    def overlay_text(self) -> str | None:
-        if not self.value[:4].any():
-            return None
-        visibility = int(self.value[4])
-        return f"TAPNext {visibility}%" if visibility >= 50 else f"occluded {visibility}%"
 
 
 class TapNextPointProcessor(ServiceProcessor):
@@ -63,7 +48,6 @@ class TapNextPointProcessor(ServiceProcessor):
         self.crop: Box | None = None if crop in ("auto", "none", None) else tuple(int(v) for v in crop)
         resize = cfg.get("resize", 512)
         self.resize = int(resize) if resize is not None else None
-        self.half_box = int(cfg.get("box_px", 24)) // 2
         self.jpeg_quality = int(cfg.get("jpeg_quality", 90))
         self.timeout = float(cfg.get("timeout", 5.0))
         self.init_timeout = float(cfg.get("init_timeout", 60.0))
@@ -108,14 +92,7 @@ class TapNextPointProcessor(ServiceProcessor):
         x0, y0 = self._view(shape)[:2]
         self._point = tracked.points[0] / self._scale + (x0, y0)
         self._visibility = float(tracked.visibility[0])
-        return self._output(shape)
-
-    def _output(self, shape: tuple[int, ...]) -> np.ndarray:
-        h, w = shape[:2]
-        x, y = self._point
-        r = self.half_box
-        box = np.rint(np.clip([x - r, y - r, x + r, y + r], 0, [w, h, w, h]))
-        return np.array([*box, round(100 * self._visibility)], dtype=np.int32)
+        return np.array([*self._point, 100 * self._visibility], dtype=np.float32)
 
     def on_start(self, frame, params: dict):
         client = self._ensure_client()

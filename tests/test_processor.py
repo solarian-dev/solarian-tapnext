@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 import requests
 
-from solarian.core.data import ImageData
+from solarian.core.data import ImageData, PointData
 
 from solarian_tapnext import processor as processor_mod
 from solarian_tapnext.model import Tracked
-from solarian_tapnext.processor import TapNextPointProcessor, TrackedPointData
+from solarian_tapnext.processor import TapNextPointProcessor
 
 #: Sent-image pixels the fake moves the point by on each track.
 STEP = np.array([5.0, 3.0], np.float32)
@@ -85,7 +85,7 @@ def _wait(predicate, timeout=2.0):
 def proc(monkeypatch):
     fake = FakeClient()
     monkeypatch.setattr(processor_mod, "TapNextClient", lambda *a, **k: fake)
-    p = TapNextPointProcessor(inputs=[ImageData()], output=TrackedPointData())
+    p = TapNextPointProcessor(inputs=[ImageData()], output=PointData())
     p._input_field_names = ["image"]
     p.fake = fake
     return p
@@ -99,28 +99,28 @@ def _started(proc, point=(400, 200), **frame):
 
 def test_idle_field_is_zero_and_never_calls_server(proc):
     out = proc(Obs(_frame()))
-    assert out.value.tolist() == [0, 0, 0, 0, 0]
+    assert out.value.tolist() == [0, 0, 0]
     assert proc.fake.inits == []
 
 
-def test_click_goes_through_the_resize_and_the_box_is_centred_on_it(proc):
+def test_click_goes_through_the_resize_and_the_point_comes_back(proc):
     _started(proc)
     (shape, point), = proc.fake.inits
     # The 800-wide frame is sent 512 wide.
     assert shape[:2] == (256, 512)
     assert point == pytest.approx((256.0, 128.0))
     out = proc(Obs(_frame()))
-    assert out.value.dtype == np.int32
-    assert out.value.tolist() == [388, 188, 412, 212, 90]
+    assert out.value.dtype == np.float32
+    assert out.value.tolist() == pytest.approx([400, 200, 90])
 
 
 def test_tracked_motion_comes_back_in_frame_pixels(proc):
     _started(proc)
     proc(Obs(_frame()))
     assert _wait(lambda: len(proc.fake.sent_shapes) >= 1)
-    assert _wait(lambda: proc._result[0][0] != 388)
+    assert _wait(lambda: proc._result[0][0] != 400)
     # One step of (5, 3) sent pixels is (7.8, 4.7) frame pixels at 512/800.
-    assert proc._result[0].tolist() == [396, 193, 420, 217, 90]
+    assert proc._result[0].tolist() == pytest.approx([407.8125, 204.6875, 90])
 
 
 def test_the_tracker_sees_the_lit_circle_and_the_point_comes_back_in_frame_pixels(proc):
@@ -131,17 +131,15 @@ def test_the_tracker_sees_the_lit_circle_and_the_point_comes_back_in_frame_pixel
     scale = 512 / max(x1 - x0, y1 - y0)
     assert max(shape[:2]) == 512
     assert point == pytest.approx(((450 - x0) * scale, (220 - y0) * scale), abs=1e-3)
-    assert proc._result[0].tolist()[:4] == [438, 208, 462, 232]
+    assert proc._result[0].tolist()[:2] == pytest.approx([450, 220], abs=1e-3)
 
 
 def test_occluded_point_keeps_its_estimate_and_says_so(proc):
     proc.fake.visibility = 0.2
     _started(proc)
     value = proc._result[0]
-    assert value.tolist() == [388, 188, 412, 212, 20]
-    assert TrackedPointData(value=value).overlay_text() == "occluded 20%"
-    assert TrackedPointData(value=np.array([1, 1, 5, 5, 87])).overlay_text() == "TAPNext 87%"
-    assert TrackedPointData().overlay_text() is None
+    assert value.tolist() == pytest.approx([400, 200, 20])
+    assert PointData(value=value).overlay_text() == "occluded 20%"
 
 
 def test_lost_session_reseeds_at_the_last_point(proc):
@@ -161,5 +159,5 @@ def test_lost_session_reseeds_at_the_last_point(proc):
 def test_stop_clears_the_point_and_resets_the_server(proc):
     _started(proc)
     proc.stop()
-    assert proc(Obs(_frame())).value.tolist() == [0, 0, 0, 0, 0]
+    assert proc(Obs(_frame())).value.tolist() == [0, 0, 0]
     assert _wait(lambda: proc.fake.resets == 1)

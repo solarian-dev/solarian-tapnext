@@ -7,26 +7,34 @@ thread. Endpoints::
     POST /init  {image_jpeg, points}   -> {points, visible, visibility, inference_ms, session}
     POST /track {image_jpeg, session?} -> {points, visible, visibility, inference_ms}
     POST /reset {}                     -> {status}
+    POST /track_episode?n=&prompt=&crop= <mp4> -> {frame, point, visibility} per line
 
 ``points`` go in as ``[[x, y], ...]`` pixels of the frame sent and come back
 in the same order and pixels, one row per query. Each ``/init`` starts a new
 ``session``; a ``/track`` that names an older one is a 409, as another client
 re-seeded the tracker and the points are its own.
+
+``/track_episode`` is the ``track_point`` op's tracking run here on an
+episode's video, ``prompt`` being ``{frame, point}``: each frame's point
+streams back in tracking order. While it runs, ``/init`` and ``/track`` are a
+409: the episode holds the model's state.
 """
 
 import argparse
+import io
+import json
 import logging
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 import cv2
 import numpy as np
 
 from solarian.services import ServiceServer
 from solarian.utils.wire import decode_arrays, encode_arrays
-from solarian_tapnext.model import DEFAULT_RESOLUTION, PATCH, PointTracker, Tracked
+from solarian_tapnext.model import DEFAULT_RESOLUTION, PATCH, PointTracker, Tracked, iter_track
 
 logger = logging.getLogger(__name__)
 
@@ -49,17 +57,22 @@ class TapNextServer(ServiceServer):
     title = "TAPNext++"
     default_port = 8767
 
-    def __init__(self, checkpoint: Optional[str] = None, resolution: int = DEFAULT_RESOLUTION):
-        super().__init__(checkpoint=checkpoint, resolution=resolution)
+    def __init__(self, checkpoint: Optional[str] = None, resolution: int = DEFAULT_RESOLUTION,
+                 compile: bool = False):
+        super().__init__(checkpoint=checkpoint, resolution=resolution, compile=compile)
         self.checkpoint = checkpoint
         self.resolution = resolution
+        self.compile = compile
         self.tracker: PointTracker | None = None
         self.session = ""
         self.tracking_active = False
+        self.streaming = False
         self._inference_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapnext")
 
     def load(self) -> None:
-        self.tracker = self._inference_thread.submit(PointTracker, self.checkpoint, self.resolution).result()
+        self.tracker = self._inference_thread.submit(
+            PointTracker, self.checkpoint, self.resolution, self.compile,
+        ).result()
         self.checkpoint = str(self.tracker.checkpoint)
 
     def warm_up(self) -> None:
@@ -70,6 +83,7 @@ class TapNextServer(ServiceServer):
         return {
             "checkpoint": self.checkpoint,
             "resolution": self.resolution,
+            "compiled": self.compile,
             "device": None if self.tracker is None else str(self.tracker.device),
             "tracking_active": self.tracking_active,
             "max_points": MAX_POINTS,
@@ -88,6 +102,8 @@ class TapNextServer(ServiceServer):
         return self._inference_thread.submit(self._init, frame, points).result()
 
     def _init(self, frame: np.ndarray, points: np.ndarray) -> Dict[str, Any]:
+        if self.streaming:
+            raise NoTrackingSession("The tracker is tracking an episode for another client")
         t0 = time.perf_counter()
         try:
             tracked = self.tracker.seed(frame, points)
@@ -102,6 +118,8 @@ class TapNextServer(ServiceServer):
         return self._inference_thread.submit(self._track, frame, session).result()
 
     def _track(self, frame: np.ndarray, session: str | None) -> Dict[str, Any]:
+        if self.streaming:
+            raise NoTrackingSession("The tracker is tracking an episode for another client")
         if not self.tracking_active:
             raise NoTrackingSession("No active tracking session; call /init first")
         if session is not None and session != self.session:
@@ -116,8 +134,44 @@ class TapNextServer(ServiceServer):
 
         self._inference_thread.submit(stop).result()
 
+    def stream_episode(self, video: bytes, n: int, seed_frame: int, point, crop) -> Iterator[str]:
+        """``/track_episode``'s lines: each step of the track runs on the inference thread."""
+        from solarian.datasets.video import decode_file
+
+        def run(fn, *args):
+            return self._inference_thread.submit(fn, *args).result()
+
+        try:
+            run(self._begin_episode)
+        except NoTrackingSession as exc:
+            yield json.dumps({"error": str(exc)}) + "\n"
+            return
+        frames = iter_track(self.tracker, decode_file(io.BytesIO(video), n), n, seed_frame, point, crop)
+        try:
+            while (item := run(next, frames, None)) is not None:
+                k, xy, visibility = item
+                yield json.dumps({"frame": k, "point": [float(xy[0]), float(xy[1])], "visibility": visibility}) + "\n"
+        except Exception as exc:
+            logger.exception("track_episode failed")
+            yield json.dumps({"error": f"{type(exc).__name__}: {exc}"}) + "\n"
+        finally:
+            # Also when the client goes away mid-stream, and the response drops this generator.
+            run(frames.close)
+            run(self._end_episode)
+
+    def _begin_episode(self) -> None:
+        if self.streaming:
+            raise NoTrackingSession("The tracker is tracking an episode for another client")
+        self.streaming = True
+        self.tracking_active = False
+
+    def _end_episode(self) -> None:
+        self.streaming = False
+        self.tracker.reset()
+
     def add_routes(self, app) -> None:
-        from fastapi import HTTPException
+        from fastapi import HTTPException, Request
+        from fastapi.responses import StreamingResponse
 
         server = self
 
@@ -141,6 +195,8 @@ class TapNextServer(ServiceServer):
             frame = frame_of(payload)
             try:
                 result = server.init(frame, points)
+            except NoTrackingSession as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
             except Exception as exc:
                 logger.exception("init failed")
                 raise HTTPException(status_code=500, detail=f"init failed: {exc!r}")
@@ -158,6 +214,21 @@ class TapNextServer(ServiceServer):
                 logger.exception("track failed")
                 raise HTTPException(status_code=500, detail=f"track failed: {exc!r}")
             return encode_arrays(result)
+
+        @app.post("/track_episode")
+        async def track_episode(request: Request, n: int, prompt: str, crop: str = "null"):
+            try:
+                parsed = json.loads(prompt)
+                seed_frame, point = int(parsed.get("frame", 0)), [float(v) for v in parsed["point"]]
+                box = json.loads(crop)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail=f"bad prompt or crop: {exc}")
+            if len(point) != 2:
+                raise HTTPException(status_code=400, detail=f"prompt.point is [x, y], got {point}")
+            return StreamingResponse(
+                server.stream_episode(await request.body(), n, seed_frame, point, None if box is None else tuple(box)),
+                media_type="application/x-ndjson",
+            )
 
         @app.post("/reset")
         def reset(body: dict):
@@ -179,12 +250,18 @@ class TapNextServer(ServiceServer):
             help=f"Square input the frame is resized to, a multiple of {PATCH}. "
             f"Below the checkpoint's own (default {DEFAULT_RESOLUTION}) the tracks lag the motion.",
         )
+        parser.add_argument(
+            "--compile",
+            action="store_true",
+            help="torch.compile the transformer blocks: about 1.5x faster a step on CUDA, "
+            "at the cost of compiling during start-up (~10 s cold, cached afterwards).",
+        )
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "TapNextServer":
         if args.resolution <= 0 or args.resolution % PATCH:
             raise SystemExit(f"--resolution must be a positive multiple of {PATCH}, got {args.resolution}")
-        return cls(checkpoint=args.checkpoint, resolution=args.resolution)
+        return cls(checkpoint=args.checkpoint, resolution=args.resolution, compile=args.compile)
 
 
 def main(argv: Optional[list] = None) -> None:
