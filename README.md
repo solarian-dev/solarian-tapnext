@@ -95,7 +95,7 @@ processor re-seeds at the last point.
 
 A UMI policy trained with a point target reads this field through its skill
 conf's `targets` mapping (`targets: {point: target_point}`; see
-solarian-umi-skill). The arm1 controller binds it to `v`: press `v`, click
+solarian-umi). The arm1 controller binds it to `v`: press `v`, click
 the wrist image, and the box follows the point; `b` clears it.
 
 ## Dataset op: `track_point`
@@ -158,10 +158,10 @@ client, and the `track_point` op over a fake tracker, without torch weights.
 
 ## License
 
-[Apache License 2.0](LICENSE). Copyright 2026 PrimaryKey Inc. The model code
+[Apache License 2.0](https://github.com/solarian-dev/solarian-tapnext/blob/main/LICENSE). Copyright 2026 PrimaryKey Inc. The model code
 in `solarian_tapnext/tapnext/` is from
 [tapnet](https://github.com/google-deepmind/tapnet), copyright Google LLC,
-Apache 2.0; see [NOTICE](NOTICE). Checkpoints keep their upstream license.
+Apache 2.0; see [NOTICE](https://github.com/solarian-dev/solarian-tapnext/blob/main/NOTICE). Checkpoints keep their upstream license.
 
 Solarian and the Solarian logo are trademarks of PrimaryKey Inc. See the
 [trademark policy](https://github.com/solarian-dev/solarian/blob/main/TRADEMARKS.md).

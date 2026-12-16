@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 # The client side runs wherever a skill or processor follows points, so it
 # needs only what solarian core already ships.
 dependencies = [
-    "solarian>=0.1.0",
+    "solarian>=0.5.0",
     "numpy",
     "opencv-python",
 ]
